@@ -20,11 +20,6 @@ autoload -Uz zmv
 path=("/opt/homebrew/bin" "$HOME/utils/bin" "$HOME/.local/bin" $path)
 
 
-# ENVIRONMENT --------------------------------------------------------------------------------------
-
-export TRASH=${HOME}/.Trash
-
-
 # PROMPT -------------------------------------------------------------------------------------------
 
 # %F{cyan} changes the color to cyan
@@ -56,7 +51,25 @@ alias b='popd'
 # moving files
 mv () { /bin/mv -i "$@" ; }             # prompt before overwriting file
 cp () { /bin/cp -i "$@" ; }             # prompt before overwriting file
-rm () { for f in "$@"; do /bin/mv -f "$f" "${TRASH}/$(basename "$f").$(date +%s)" ; done ; }
+# Recoverable rm: moves files to the Finder Trash instead of deleting them (Put Back works).
+# rm-style flags are ignored, except that -f silences missing-file errors.
+# Args after -- are always filenames. For real deletion, use `command rm` or nuke.
+rm () {
+  local -a files; local f force=0 opts=1 rc=0
+  for f in "$@"; do
+    if (( opts )) && [[ $f == -* ]]; then
+      [[ $f == -- ]] && opts=0
+      [[ $f == -*f* ]] && force=1
+    elif [[ -e $f || -L $f ]]; then
+      [[ $f == -* ]] && f=./$f      # /usr/bin/trash rejects args starting with -
+      files+=("$f")
+    elif (( ! force )); then
+      print -u2 "rm: $f: No such file or directory"; rc=1
+    fi
+  done
+  if (( ${#files} )); then /usr/bin/trash "${files[@]}" || rc=$?; fi
+  return rc
+}
 nuke () { /bin/rm -r "$@" ; }
 
 # default flags
