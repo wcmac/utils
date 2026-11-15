@@ -22,7 +22,8 @@ GitHub account.
 - Ask for explicit permission before every push. Each push needs its own yes.
   The hook below also forces a permission prompt for every push.
 - Keep this repo's content, comments, and commit messages free of anything
-  private. Never commit tokens or credentials.
+  private. Never commit tokens or credentials, and don't put session links
+  (such as a `Claude-Session:` trailer) in commit messages.
 
 ### The hook
 
