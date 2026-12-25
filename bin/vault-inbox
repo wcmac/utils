@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""vault-inbox – review changes proposed to an Obsidian vault, one by one.
+
+Each change is a JSON file in the inbox folder. It either creates a note or
+replaces exact pieces of text in one:
+
+  {"action": "create", "note": "notes/x.md", "content": "..."}
+  {"action": "replace", "note": "notes/x.md",
+   "edits": [{"old": "...", "new": "..."}]}
+
+vault-inbox shows a diff of each change and asks whether to apply it, reject
+it or skip it. Changes that break the rules below are rejected without asking.
+
+  - The note must be a .md file inside the vault, and not in journal/ or a
+    hidden folder, nor an AGENTS.md, CLAUDE.md or GEMINI.md.
+  - "create" needs a note that doesn't exist, in a folder that does.
+  - Each "old" text must appear exactly once in the note, and edits must not
+    overlap. If any edit doesn't fit, none are applied.
+
+Handled files move to applied/ or rejected/ inside the inbox; a rejected one
+gets a .reason.txt beside it. Files that aren't JSON are left alone, as are
+new ones that don't parse yet, since they may still be syncing. Before a note
+is edited, a copy goes to ~/.local/state/vault-inbox/originals/.
+
+Config file, shared with vault-mirror (~/.config/vault-mirror/config):
+
+  vault = ~/path/to/My Vault
+  mirror = ~/path/to/obsidian-gemini/vault-mirror
+  inbox = ~/path/to/obsidian-gemini/inbox
+
+Exit status: 0 on success, nonzero if anything failed. A rejected or skipped
+change is not a failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import difflib
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unicodedata
+from contextlib import contextmanager, suppress
+from pathlib import Path
+
+HOME = Path.home()
+# These can be overridden only so the tests never touch the real ones.
+CONFIG = Path(os.environ.get('VAULT_MIRROR_CONFIG',
+                             HOME / '.config/vault-mirror/config'))
+STATE = Path(os.environ.get('VAULT_INBOX_STATE',
+                            HOME / '.local/state/vault-inbox'))
+LOCK = os.environ.get('VAULT_INBOX_LOCK', f'/tmp/vault-inbox-{os.getuid()}.lock')
+CLOUD_ONLY = {'dataless': 0x40000000, 'hidden': stat.UF_HIDDEN}[
+    os.environ.get('VAULT_MIRROR_CLOUD_ONLY_FLAG', 'dataless')]
+SETTLE_SECONDS = int(os.environ.get('VAULT_INBOX_SETTLE_SECONDS', 600))
+
+MAX_BYTES = 1_000_000                     # size limit for a change file
+OFF_LIMITS_FOLDERS = {'journal'}          # at the top of the vault
+OFF_LIMITS_NOTES = {'agents.md', 'claude.md', 'gemini.md'}
+
+FIELDS = {'create': {'action', 'note', 'content'},
+          'replace': {'action', 'note', 'edits'}}
+
+
+class Rejected(Exception):
+    """The change breaks a rule. The message is saved for its author."""
+
+
+class Failed(Exception):
+    """This change couldn't be handled; it stays in the inbox."""
+
+
+class Stop(Exception):
+    """Something is wrong enough to end the run."""
+
+
+# ── Output ───────────────────────────────────────────────────────────────────
+
+def visible(text: str) -> str:
+    """Text safe to print: control, invisible and look-alike space
+    characters are shown as codes, so they can't hide or fake anything."""
+    out = []
+    for c in text:
+        if c == '\t':
+            out.append('⟨tab⟩')
+        elif c != ' ' and unicodedata.category(c) in (
+                'Cc', 'Cf', 'Cs', 'Co', 'Cn', 'Zl', 'Zp', 'Zs'):
+            out.append(f'⟨U+{ord(c):04X}⟩')
+        else:
+            out.append(c)
+    return ''.join(out)
+
+
+def say(msg: str = '') -> None:
+    print(msg, flush=True)
+
+
+def fail(msg: str) -> None:
+    sys.stdout.flush()
+    print(f'vault-inbox: {msg}', file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def diff_lines(before: bytes, after: bytes) -> list[str]:
+    def split(data: bytes) -> list[str]:
+        # Only \n ends a line. (splitlines() would hide \r, \f and others.)
+        return re.findall(r'[^\n]*\n|[^\n]+', data.decode())
+
+    out = []
+    for line in difflib.unified_diff(split(before), split(after), n=3):
+        if line.startswith(('---', '+++')) and not out:
+            continue                      # the file header
+        out.append(visible(line[:-1] if line.endswith('\n') else line))
+        if not line.endswith('\n'):
+            out.append('\\ No newline at end of note')
+    return out
+
+
+# ── Folders and config ───────────────────────────────────────────────────────
+
+def setting(text: str, key: str) -> Path:
+    values = re.findall(rf'^[ \t]*{key}[ \t]*=[ \t]*(.*?)[ \t]*$', text, re.M)
+    if not values or not values[0]:
+        fail(f"{CONFIG}: no value for '{key}'")
+    if len(values) > 1:
+        fail(f"{CONFIG}: '{key}' is set more than once")
+    path = os.path.expanduser(values[0])
+    if not os.path.isabs(path):
+        fail(f"{CONFIG}: '{key}' must be an absolute path: {path}")
+    if not os.path.isdir(path):
+        fail(f'{key} folder not found: {path}')
+    return true_path(path)
+
+
+def true_path(path: str | Path) -> Path:
+    """The path as it is on disk: symlinks followed, real capitalization."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b'\0' * 1024)
+    finally:
+        os.close(fd)
+    return Path(os.fsdecode(raw.split(b'\0', 1)[0]))
+
+
+def overlap(a: Path, b: Path) -> bool:
+    return a == b or a in b.parents or b in a.parents
+
+
+def load_folders() -> tuple[Path, Path]:
+    try:
+        text = CONFIG.read_text()
+    except OSError as exc:
+        fail(f'cannot read the config file {CONFIG}: {exc.strerror} (see --help)')
+    vault, mirror, inbox = (setting(text, k) for k in ('vault', 'mirror', 'inbox'))
+    if not (vault / '.obsidian').is_dir():
+        fail(f'not an Obsidian vault (no .obsidian folder): {vault}')
+    if (inbox.parent.name, inbox.name) != ('obsidian-gemini', 'inbox'):
+        fail(f"the inbox folder must be named 'inbox' inside 'obsidian-gemini': {inbox}")
+    if overlap(inbox, vault):
+        fail(f'the inbox and the vault overlap: {inbox}')
+    if overlap(inbox, mirror):
+        fail(f'the inbox and the mirror overlap: {inbox}')
+    state = Path(os.path.realpath(STATE))
+    if any(overlap(state, p) for p in (vault, mirror, inbox)):
+        fail(f'the state folder overlaps the vault, mirror or inbox: {state}')
+    return vault, inbox
+
+
+# ── Reading and checking a change ────────────────────────────────────────────
+
+def is_cloud_only(path: Path) -> bool:
+    try:
+        return bool(os.lstat(path).st_flags & CLOUD_ONLY)
+    except FileNotFoundError:
+        return os.path.lexists(path.parent / f'.{path.name}.icloud')
+
+
+def read_change_file(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as f:
+        return f.read(MAX_BYTES + 1)
+
+
+def parse_change(data: bytes) -> object:
+    """Parse strictly. Raises ValueError if it isn't complete, valid JSON."""
+    def pairs(items):
+        d = dict(items)
+        if len(d) != len(items):
+            raise Rejected('a field appears twice in the same object')
+        return d
+
+    def constant(name):
+        raise ValueError(f'{name} is not valid JSON')
+
+    try:
+        return json.loads(data.decode('utf-8'), object_pairs_hook=pairs,
+                          parse_constant=constant)
+    except RecursionError:
+        raise Rejected('the JSON is nested too deeply') from None
+
+
+def need_fields(obj: object, fields: set[str], what: str) -> None:
+    if not isinstance(obj, dict):
+        raise Rejected(f'{what} must be a JSON object')
+    missing, extra = fields - obj.keys(), obj.keys() - fields
+    if missing:
+        raise Rejected(f'{what} is missing: {", ".join(sorted(missing))}')
+    if extra:
+        raise Rejected(f'{what} has unknown fields: {", ".join(sorted(extra))}')
+
+
+def need_text(value: object, what: str) -> bytes:
+    if not isinstance(value, str):
+        raise Rejected(f'{what} must be a string')
+    try:
+        return value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise Rejected(f'{what} has invalid Unicode (a lone surrogate)') from None
+
+
+def check_allowed(parts: tuple[str, ...]) -> None:
+    """Refuse off-limits places, ignoring case and how accents are encoded."""
+    fold = [unicodedata.normalize('NFC', p).casefold() for p in parts]
+    if any(p.startswith('.') for p in fold):
+        raise Rejected('hidden files and folders are off limits')
+    if fold[0] in OFF_LIMITS_FOLDERS:
+        raise Rejected(f'{fold[0]}/ is off limits')
+    if fold[-1] in OFF_LIMITS_NOTES:
+        raise Rejected(f'{parts[-1]} files are off limits')
+    if not parts[-1].endswith('.md'):
+        raise Rejected('"note" must be a .md file')
+
+
+def find_note(vault: Path, note: str) -> tuple[Path, bool]:
+    """Return the note's real path, and whether it exists."""
+    parts = note.split('/')
+    if note.startswith(('/', '~')):
+        raise Rejected('"note" must be a path relative to the vault')
+    if any(p in ('', '.', '..') for p in parts):
+        raise Rejected('"note" must not contain empty, "." or ".." parts')
+    if any(c in '\\:' or unicodedata.category(c) in
+           ('Cc', 'Cf', 'Cs', 'Co', 'Zl', 'Zp') for c in note):
+        raise Rejected('"note" has characters that are not allowed in a path')
+    check_allowed(tuple(parts))
+
+    path = vault.joinpath(*parts)
+    try:
+        if not path.parent.is_dir():
+            raise Rejected("the note's folder doesn't exist")
+        folder = true_path(path.parent)
+        if is_cloud_only(path):
+            raise Stop(f'{visible(note)} is cloud-only (evicted by iCloud).\n'
+                       'In Finder, right-click the vault folder and choose '
+                       'Keep Downloaded, then retry.')
+        exists = os.path.lexists(path)
+        if exists and not path.is_file():
+            raise Rejected('"note" is not a regular file')
+        real = true_path(path) if exists else folder / parts[-1]
+        if exists and is_cloud_only(real):
+            raise Stop(f'{visible(str(real))} is cloud-only (evicted by iCloud)')
+    except OSError as exc:
+        if exc.errno in (errno.ENAMETOOLONG, errno.ELOOP, errno.EILSEQ):
+            raise Rejected(f'"note" is not a usable path: {exc.strerror}') from None
+        raise Failed(f'cannot open the note: {exc.strerror}') from None
+    # Check again with the real names, which symlinks may have changed.
+    if vault not in real.parents:
+        raise Rejected('"note" leads outside the vault')
+    check_allowed(real.relative_to(vault).parts)
+    return real, exists
+
+
+def apply_edits(text: bytes, edits: object) -> bytes:
+    if not isinstance(edits, list) or not edits:
+        raise Rejected('"edits" must be a non-empty list')
+    spans = []
+    for n, edit in enumerate(edits, 1):
+        need_fields(edit, {'old', 'new'}, f'edit {n}')
+        old = need_text(edit['old'], f'edit {n}: "old"')
+        new = need_text(edit['new'], f'edit {n}: "new"')
+        if not old:
+            raise Rejected(f'edit {n}: "old" is empty')
+        start = text.find(old)
+        if start < 0:
+            raise Rejected(f'edit {n}: the "old" text is not in the note')
+        if text.find(old, start + 1) >= 0:
+            raise Rejected(f'edit {n}: the "old" text appears more than once')
+        spans.append((start, start + len(old), new, n))
+    spans.sort()
+    out, pos, last = [], 0, 0
+    for start, end, new, n in spans:
+        if start < pos:
+            raise Rejected(f'edits {min(last, n)} and {max(last, n)} overlap')
+        out += [text[pos:start], new]
+        pos, last = end, n
+    return b''.join(out) + text[pos:]
+
+
+class Change:
+    """A valid change, worked out against the note as it is now."""
+
+    def __init__(self, vault: Path, data: bytes, obj: object):
+        if not isinstance(obj, dict):
+            raise Rejected('the file must hold one JSON object')
+        self.action = obj.get('action')
+        if not isinstance(self.action, str) or self.action not in FIELDS:
+            raise Rejected('"action" must be "create" or "replace"')
+        need_fields(obj, FIELDS[self.action], 'the change')
+        need_text(obj['note'], '"note"')
+        self.path, exists = find_note(vault, obj['note'])
+        self.note = str(self.path.relative_to(vault))
+        self.data = data
+
+        self.before = b''
+        if self.action == 'create':
+            self.after = need_text(obj['content'], '"content"')
+            if exists:
+                raise Rejected('the note already exists')
+            return
+        if not exists:
+            raise Rejected("the note doesn't exist")
+        try:
+            self.before = self.path.read_bytes()
+        except OSError as exc:
+            raise Failed(f'cannot read the note: {exc.strerror}') from None
+        try:
+            self.before.decode('utf-8')
+        except UnicodeDecodeError:
+            raise Rejected('the note is not UTF-8 text') from None
+        self.after = apply_edits(self.before, obj['edits'])
+        if self.after == self.before:
+            raise Rejected('the change makes no difference to the note')
+
+    def show(self) -> None:
+        lines = diff_lines(self.before, self.after)
+        for line in lines:
+            say('  ' + line)
+        added = sum(x.startswith('+') for x in lines)
+        removed = sum(x.startswith('-') for x in lines)
+        say(f'{self.action} {visible(self.note)}: '
+            f'{added} lines added, {removed} removed')
+
+
+# ── Changing files ───────────────────────────────────────────────────────────
+
+@contextmanager
+def signals_held():
+    """Let a step finish before Ctrl-C or a polite kill takes effect."""
+    held = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, held)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def move_new(src: Path, dst: Path) -> None:
+    """Rename in one step, failing with FileExistsError if dst exists."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    RENAME_EXCL = 4
+    if libc.renamex_np(os.fsencode(src), os.fsencode(dst), RENAME_EXCL):
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(dst))
+
+
+def put_in_place(temp: Path, change: Change) -> None:
+    if change.action == 'create':
+        move_new(temp, change.path)
+    else:
+        os.replace(temp, change.path)
+
+
+def write_synced(path: Path, data: bytes, mode: str) -> None:
+    with open(path, mode) as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def file_away(src: Path, folder: str, reason: str = '') -> str:
+    """Move a change file to applied/ or rejected/, never overwriting."""
+    into = src.parent / folder
+    into.mkdir(exist_ok=True)
+    if into.is_symlink():
+        raise OSError(errno.ELOOP, 'is a symlink', str(into))
+    stem = src.stem
+    while len(os.fsencode(stem)) > 200:        # leave room for the endings
+        stem = stem[:-1]
+    for n in range(1, 10_000):
+        name = f'{stem}{f"-{n}" if n > 1 else ""}{src.suffix}'
+        note = into / f'{name}.reason.txt'
+        if os.path.lexists(note):
+            continue
+        try:
+            move_new(src, into / name)
+        except FileExistsError:
+            continue
+        if reason:
+            write_synced(note, (reason + '\n').encode('utf-8', 'replace'), 'xb')
+        return f'{folder}/{name}'
+    raise OSError(errno.EEXIST, 'too many files with this name', str(src))
+
+
+PENDING = STATE / 'pending.json'     # exists only while a note is being changed
+
+
+def apply(vault: Path, src: Path, change: Change) -> tuple[str, str]:
+    """Make the change. Returns where the change file and the copy went.
+
+    The new text is built in the state folder, then moved over the note in
+    one step. PENDING names that temp file: if a run dies partway, the next
+    one knows the note was changed if and only if the temp file is gone."""
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.path.lexists(PENDING):
+        raise Stop('an earlier change has not been finished; run again')
+    saved = ''
+    if change.action == 'replace':
+        stamp = time.strftime('%Y-%m-%d-%H%M%S-')
+        (STATE / 'originals').mkdir(exist_ok=True, mode=0o700)
+        copy = Path(tempfile.mkdtemp(prefix=stamp, dir=STATE / 'originals'),
+                    change.path.name)
+        cp = subprocess.run(['/bin/cp', '-p', change.path, copy],
+                            stderr=subprocess.PIPE, text=True)
+        if not os.path.lexists(change.path) or (
+                cp.returncode == 0 and copy.read_bytes() != change.before):
+            raise Failed('the note changed after the diff was shown; run again')
+        if cp.returncode:
+            raise Failed(f'could not save a copy of the note: {cp.stderr.strip()}')
+        saved = str(copy)
+
+    temp = Path(tempfile.mkdtemp(prefix='new-', dir=STATE), change.path.name)
+    try:
+        if saved:            # start from a copy, to keep tags and permissions
+            subprocess.run(['/bin/cp', '-p', saved, temp], check=True)
+            write_synced(temp, change.after, 'wb')
+        else:
+            write_synced(temp, change.after, 'xb')
+            os.chmod(temp, 0o600)
+        write_synced(PENDING, json.dumps({
+            'temp': str(temp), 'file': src.name, 'note': change.note,
+            'sha256': hashlib.sha256(change.data).hexdigest()}).encode(), 'xb')
+
+        # The last look before writing.
+        if read_change_file(src) != change.data:
+            raise Failed('the change file was modified after the diff was shown; run again')
+        try:
+            now = Change(vault, change.data, parse_change(change.data))
+        except Rejected as exc:
+            raise Failed(f'the note changed after the diff was shown ({exc}); run again')
+        if (now.path, now.before) != (change.path, change.before):
+            raise Failed('the note changed after the diff was shown; run again')
+        put_in_place(temp, change)
+    except BaseException:
+        if temp.exists():
+            PENDING.unlink(missing_ok=True)
+            temp.unlink()
+        raise
+    finally:
+        if not temp.exists():
+            with suppress(OSError):      # only an empty folder left over
+                temp.parent.rmdir()
+
+    # From here on the note is changed. Without PENDING, the change would be
+    # offered again and could be applied twice, so never carry on without
+    # filing it: stop, and let the next run finish.
+    try:
+        where = file_away(src, 'applied')
+        PENDING.unlink()
+    except OSError as exc:
+        raise Stop(f'{visible(change.note)} WAS changed, but {visible(src.name)} '
+                   f'could not be moved to applied/:\n{visible(str(exc))}\n'
+                   'Fix that and run again: the next run will finish moving it, '
+                   'and will not apply it twice.'
+                   + (f'\nOriginal saved as {visible(saved)}' if saved else '')) from None
+    return where, saved
+
+
+def interrupted_change(inbox: Path) -> tuple[bool, Path | None, str] | None:
+    """What an interrupted run left: (note was changed, file, note).
+
+    The file is the change file if the note was changed (None if it's gone),
+    or else the unused temp file."""
+    try:
+        p = json.loads(PENDING.read_bytes())
+        temp, src = Path(p['temp']), inbox / p['file']
+        note, sha = p['note'], p['sha256']
+    except FileNotFoundError:
+        return None
+    except (ValueError, KeyError, TypeError):
+        # Cut short while being written, so the note was not reached yet.
+        return False, None, '(unknown)'
+    if temp.exists():
+        return False, temp, note
+    try:
+        same = hashlib.sha256(read_change_file(src)).hexdigest() == sha
+    except OSError:
+        same = False
+    return True, src if same else None, note
+
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+def ask() -> str:
+    """Return 'apply', 'reject' or 'skip'."""
+    termios.tcflush(sys.stdin, termios.TCIFLUSH)   # ignore keys typed earlier
+    while True:
+        print('[a]pply, [r]eject or [s]kip? [s] ', end='', flush=True)
+        line = sys.stdin.readline()
+        if not line:
+            say()
+            return 'skip'
+        answer = line.strip().lower()
+        for word in ('apply', 'reject', 'skip'):
+            if answer in (word, word[0]):
+                return word
+        if not answer:
+            return 'skip'
+
+
+def handle(vault: Path, src: Path, live: bool, counts: dict[str, int]) -> None:
+    """Deal with one .json file."""
+    say(f'\n── {visible(src.name)}')
+    try:
+        try:
+            st = os.lstat(src)
+            if not stat.S_ISREG(st.st_mode):
+                say('Left alone: not a regular file.')
+                counts['left alone'] += 1
+                return
+            data = read_change_file(src)
+            if len(data) > MAX_BYTES:
+                raise Rejected(f'the file is over the limit of {MAX_BYTES:,} bytes')
+            try:
+                obj = parse_change(data)
+            except ValueError as exc:
+                if time.time() - max(st.st_mtime, st.st_ctime) < SETTLE_SECONDS:
+                    say('Left alone: not complete JSON yet, but the file is new, '
+                        'so it may still be syncing.')
+                    counts['left alone'] += 1
+                    return
+                raise Rejected(f'not valid JSON: {exc}') from None
+            change = Change(vault, data, obj)
+        except Rejected as exc:
+            reason = visible(str(exc))[:500]
+            if not live:
+                counts['to be rejected'] += 1
+                say(f'Would be rejected: {reason}')
+            else:
+                with signals_held():
+                    where = file_away(src, 'rejected', reason)
+                    counts['rejected'] += 1
+                say(f'Rejected: {reason}\nMoved to {visible(where)}')
+            return
+
+        change.show()
+        if not live:
+            counts['waiting for your review'] += 1
+            return
+        answer = ask()
+        if answer == 'skip':
+            counts['skipped'] += 1
+            say('Skipped: it stays in the inbox.')
+        elif answer == 'reject':
+            with signals_held():
+                where = file_away(src, 'rejected', 'Rejected on review.')
+                counts['rejected'] += 1
+            say(f'Rejected. Moved to {visible(where)}')
+        else:
+            with signals_held():
+                where, saved = apply(vault, src, change)
+                counts['applied'] += 1
+                say(f'Applied. Moved to {visible(where)}')
+                if saved:
+                    say(f'Original saved as {visible(saved)}')
+    except Failed as exc:
+        counts['failed'] += 1
+        say(f'FAILED: {visible(str(exc))}')
+    except (OSError, subprocess.CalledProcessError) as exc:
+        counts['failed'] += 1
+        say(f'FAILED: {visible(str(exc))}')
+
+
+def finish_interrupted(inbox: Path, live: bool, counts: dict[str, int]) -> str:
+    """Tidy up after a run that died. Returns a file name to pass over."""
+    left = interrupted_change(inbox)
+    if left is None:
+        return ''
+    changed, src, note = left
+    what = ('had already changed' if changed else 'had not yet changed')
+    say(f'An earlier run was interrupted. It {what} {visible(note)}.')
+    if not live:
+        return src.name if changed and src else ''
+    with signals_held():
+        if src and not changed:
+            src.unlink()
+            src.parent.rmdir()
+        elif src:
+            say(f'Moved its file to {visible(file_away(src, "applied"))}')
+            counts['applied'] += 1
+        PENDING.unlink()
+    return ''
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog='vault-inbox', description=__doc__, allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('-n', '--dry-run', action='store_true',
+                        help='show every change, and change nothing')
+    args = parser.parse_args()
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding='utf-8', errors='backslashreplace')
+
+    vault, inbox = load_folders()
+    lock = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fail(f'another run is in progress (lock: {LOCK})')
+
+    live = not args.dry_run and sys.stdin.isatty() and sys.stdout.isatty()
+    counts = dict.fromkeys(('applied', 'rejected', 'skipped',
+                            'waiting for your review', 'to be rejected',
+                            'left alone', 'failed'), 0)
+    code = 0
+    try:
+        pass_over = finish_interrupted(inbox, live, counts)
+        for name in sorted(os.listdir(inbox)):
+            src = inbox / name
+            if name.startswith('.') or name in ('applied', 'rejected', pass_over):
+                continue
+            if not name.lower().endswith('.json'):
+                say(f'\n── {visible(name)}\nLeft alone: not a .json file.')
+                counts['left alone'] += 1
+                continue
+            handle(vault, src, live, counts)
+    except KeyboardInterrupt:
+        say('\nInterrupted.')
+        code = 130
+    except Stop as exc:
+        counts['failed'] += 1
+        say(f'STOPPED: {exc}')
+    except OSError as exc:
+        counts['failed'] += 1
+        say(f'FAILED: {visible(str(exc))}')
+
+    say()
+    if not live:
+        say('Nothing was changed: ' + ('this is a dry run.' if args.dry_run
+            else 'there is no terminal to ask on.'))
+    always = ('applied', 'rejected', 'skipped')
+    say(', '.join(f'{n} {what}' for what, n in counts.items()
+                  if n or (live and what in always)) or 'The inbox is empty.')
+    sys.exit(code or (1 if counts['failed'] else 0))
+
+
+if __name__ == '__main__':
+    main()
