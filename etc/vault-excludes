@@ -1,0 +1,23 @@
+# Files in an Obsidian vault that copies of it should leave out.
+# Used by bin/vault-mirror. One pattern per line; a pattern matches at any
+# depth. Lines starting with # are comments (rsync skips them; tar doesn't).
+
+# Obsidian trash and per-device window state
+.trash
+.obsidian/workspace*.json
+
+# Plugin indexes and caches: regenerable, and may hold copies of vault text
+.obsidian/copilot-index-*.json
+.obsidian/plugins/obsidian-completr/scanned_words.txt
+
+# Version control
+.git
+
+# macOS metadata
+.DS_Store
+._*
+.AppleDouble
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.fseventsd

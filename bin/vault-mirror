@@ -1,0 +1,133 @@
+#!/bin/bash
+# vault-mirror – one-way mirror of an Obsidian vault into another folder
+# (such as one that Google Drive syncs). Run with --help for details.
+
+set -u
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin    # built-in tools, also under launchd
+
+CONFIG="${VAULT_MIRROR_CONFIG:-$HOME/.config/vault-mirror/config}"
+# Overridable only so the tests can run without cloud-only files or a real lock.
+LOCK="${VAULT_MIRROR_LOCK:-/tmp/vault-mirror-$UID.lock}"
+CLOUD_ONLY_FLAG="${VAULT_MIRROR_CLOUD_ONLY_FLAG:-dataless}"
+
+usage() {
+    cat <<EOF
+usage: vault-mirror [-n | --dry-run] [-h | --help]
+
+Make the mirror folder an exact copy of the vault, minus the patterns in
+etc/vault-excludes. Anything else in the mirror is DELETED, including
+excluded files already there. The vault is only ever read.
+
+  -n, --dry-run   list what would be copied and deleted; change nothing
+
+Config file (now $CONFIG):
+
+  vault = ~/path/to/My Vault
+  mirror = ~/path/to/obsidian
+
+Values run to the end of the line: don't quote or escape them.
+
+Refuses to run if any vault file is cloud-only (evicted by iCloud), or if
+the mirror folder is missing, overlaps the vault, or isn't named "obsidian".
+Exits 0 on success, nonzero on any failure.
+EOF
+}
+
+say()  { printf '%s\n' "$*"; }
+fail() { printf 'vault-mirror: %s\n' "$*" >&2; exit 1; }
+
+dry_run=
+case "${1-}" in
+    '') ;;
+    -n|--dry-run) dry_run=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+[ $# -le 1 ] || { usage >&2; exit 2; }
+
+EXCLUDES="$(cd "$(dirname "$0")/.." && pwd -P)/etc/vault-excludes"
+[ -r "$EXCLUDES" ] || fail "exclusion list not found: $EXCLUDES"
+
+# ── Config ───────────────────────────────────────────────────────────────────
+
+[ -r "$CONFIG" ] || fail "config file not found: $CONFIG (see --help)"
+
+setting() {  # print the value of KEY, with a leading ~/ expanded
+    local v
+    v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONFIG" |
+        sed 's/[[:space:]]*$//')
+    case "$v" in
+        '') fail "$CONFIG: no value for '$1'" ;;
+        *$'\n'*) fail "$CONFIG: '$1' is set more than once" ;;
+        '~/'*) v="$HOME/${v#??}" ;;
+    esac
+    case "$v" in /*) ;; *) fail "$CONFIG: '$1' must be an absolute path: $v" ;; esac
+    printf '%s\n' "$v"
+}
+vault=$(setting vault) || exit 1
+mirror=$(setting mirror) || exit 1
+
+# ── Preflight ────────────────────────────────────────────────────────────────
+
+[ -d "$vault" ]  || fail "vault not found: $vault"
+[ -d "$mirror" ] || fail "mirror folder not found: $mirror"
+# Follow symlinks, so the checks below apply to the real folders.
+vault=$(cd "$vault" && pwd -P)   || fail "cannot open the vault"
+mirror=$(cd "$mirror" && pwd -P) || fail "cannot open the mirror folder"
+
+[ -d "$vault/.obsidian" ] || fail "not an Obsidian vault (no .obsidian folder): $vault"
+[ "$(basename "$mirror")" = obsidian ] ||
+    fail "the mirror folder must be named 'obsidian': $mirror"
+
+is_within() {  # is folder $1 the same as, or inside, folder $2? (by inode)
+    local p=$1 id
+    id=$(stat -f %d:%i "$2") || return 0
+    while :; do
+        [ "$(stat -f %d:%i "$p")" = "$id" ] && return 0
+        [ "$p" = / ] && return 1
+        p=$(dirname "$p")
+    done
+}
+is_within "$mirror" "$vault" && fail "the mirror folder is inside the vault: $mirror"
+is_within "$vault" "$mirror" && fail "the vault is inside the mirror folder: $vault"
+
+out=
+# A kernel lock on fd 9: released when this script and any rsync it started end,
+# however they end. The empty lock file stays behind.
+exec 9>>"$LOCK" || fail "cannot open the lock file: $LOCK"
+lockf -s -t 0 9 || fail "another run is in progress (lock: $LOCK)"
+trap 'rm -f ${out:+"$out"}' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+cloud_only=$(cd "$vault" && find . \( -flags "+$CLOUD_ONLY_FLAG" -o -name '.*.icloud' \) -print) ||
+    fail "could not read the whole vault; nothing was changed"
+if [ -n "$cloud_only" ]; then
+    printf '%s\n' "$cloud_only" | sed 's|^\./|  |' >&2
+    fail "$(printf '%s\n' "$cloud_only" | wc -l | tr -d ' ') vault items are cloud-only (listed above); nothing was changed.
+In Finder, right-click the vault folder and choose Keep Downloaded, then retry."
+fi
+
+# ── Sync ─────────────────────────────────────────────────────────────────────
+
+# No owners, permissions or extended attributes: Google Drive doesn't keep
+# them. -O: nor folder times. -W: don't read old mirror files to compute
+# deltas, which would download them.
+rsync_opts=(-rltOW --delete --delete-excluded "--exclude-from=$EXCLUDES")
+
+total=$(rsync -r --list-only "--exclude-from=$EXCLUDES" "$vault/" | grep -c '^-')
+[ "$total" -gt 0 ] || fail "found no files to mirror; nothing was changed"
+
+out=$(mktemp /tmp/vault-mirror.XXXXXX) || fail "cannot create a temp file"
+rsync "${rsync_opts[@]}" ${dry_run:+-n} -i "$vault/" "$mirror/" >"$out"
+rc=$?
+
+cat "$out"
+copied=$(grep -c '^>f' "$out")
+deleted=$(grep '^\*deleting' "$out" | grep -vc '/$')
+if [ -n "$dry_run" ]; then
+    say "Dry run: would copy $copied files and delete $deleted; $total files in the vault to mirror."
+else
+    say "Copied $copied files, deleted $deleted; $total files in the vault to mirror."
+fi
+[ $rc = 0 ] || fail "FAILED: rsync exited with code $rc; the mirror may be incomplete"

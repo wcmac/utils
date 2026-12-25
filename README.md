@@ -5,6 +5,7 @@ Personal command-line utilities and shell configuration.
 ## Structure
 
 - `bin/` — executable scripts
+- `etc/` — data files the scripts use
 - `zsh/` — zsh configuration, intended to be sourced from `~/.zshrc`
 
 ## Setup
