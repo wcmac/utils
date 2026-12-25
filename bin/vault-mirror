@@ -29,13 +29,14 @@ check the list with -n, then approve that number with --allow-deletions.
 Config file (now $CONFIG):
 
   vault = ~/path/to/My Vault
-  mirror = ~/path/to/obsidian
+  mirror = ~/path/to/obsidian-gemini/vault-mirror
   max_deletions = $DEFAULT_LIMIT     (optional; 0 means never delete)
 
 Values run to the end of the line: don't quote or escape them.
 
 Refuses to run if any vault file is cloud-only (evicted by iCloud), or if
-the mirror folder is missing, overlaps the vault, or isn't named "obsidian".
+the mirror folder is missing, overlaps the vault, or isn't named
+"vault-mirror" inside a folder named "obsidian-gemini".
 Exits 0 on success, nonzero on any failure.
 EOF
 }
@@ -81,8 +82,12 @@ vault=$(cd "$vault" && pwd -P)   || fail "cannot open the vault"
 mirror=$(cd "$mirror" && pwd -P) || fail "cannot open the mirror folder"
 
 [ -d "$vault/.obsidian" ] || fail "not an Obsidian vault (no .obsidian folder): $vault"
-[ "$(basename "$mirror")" = obsidian ] ||
-    fail "the mirror folder must be named 'obsidian': $mirror"
+# Both names, so a wrong path can't wipe another folder, such as the holder
+# (which has other files in it).
+case "$mirror" in
+    */obsidian-gemini/vault-mirror) ;;
+    *) fail "the mirror folder must be named 'vault-mirror' inside 'obsidian-gemini': $mirror" ;;
+esac
 
 is_within "$mirror" "$vault" && fail "the mirror folder is inside the vault: $mirror"
 is_within "$vault" "$mirror" && fail "the vault is inside the mirror folder: $vault"

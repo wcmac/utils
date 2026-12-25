@@ -15,7 +15,7 @@ trap 'chmod -R u+rwx "$T"; /bin/rm -rf "$T"' EXIT
 
 export VAULT_MIRROR_CONFIG="$T/config" VAULT_MIRROR_LOCK="$T/lock"
 export VAULT_MIRROR_CLOUD_ONLY_FLAG=hidden
-V="$T/Bob's Vault"; D="$T/My Drive/obsidian"
+V="$T/Bob's Vault"; D="$T/My Drive/obsidian-gemini/vault-mirror"
 
 pass=0; failn=0
 ok()  { echo "PASS: $1"; pass=$((pass+1)); }
@@ -34,6 +34,7 @@ state() { (cd "$1" && find . -exec stat -f '%N %z %m %p' {} + | sort; find . -ty
 
 mkdir -p "$V/.obsidian/plugins/p" "$V/sub dir" "$V/.trash" "$V/.git" \
          "$D/.obsidian" "$D/old" "$T/wrong"
+echo a > "$D/../AGENTS.md"; mkdir "$D/../inbox"; echo i > "$D/../inbox/i.json"    # not the mirror's
 echo one > "$V/it's é.md"; echo two > "$V/sub dir/b.md"; echo s > "$V/.obsidian/app.json"
 echo p > "$V/.obsidian/plugins/p/main.js"
 for f in .trash/t .git/g .DS_Store "sub dir/._b.md" .obsidian/workspace.json \
@@ -46,18 +47,29 @@ touch -t 202001010000 "$D/it's é.md"
 
 before=$(state "$D")
 expect "no config"                    1 "config file not found"
-config "$V" "$T/nope/obsidian";  expect "missing mirror"         1 "mirror folder not found"
+G=obsidian-gemini/vault-mirror; misnamed="must be named 'vault-mirror' inside 'obsidian-gemini'"
+config "$V" "$T/nope/$G";        expect "missing mirror"         1 "mirror folder not found"
 config "$T/nope" "$D";           expect "missing vault"          1 "vault not found"
-config "$V" "$T/wrong";          expect "wrong mirror name"      1 "must be named 'obsidian'"
+mkdir -p "$T/n/obsidian" "$T/n/vault-mirror" "$T/n/obsidian-gemini/obsidian" "$T/n/$G/vault-mirror" \
+         "$T/n/my-obsidian-gemini/vault-mirror" "$T/n/obsidian-gemini/my-vault-mirror"
+for d in "$T/wrong" "$T/n/obsidian" "$T/n/obsidian-gemini/obsidian" "$T/n/vault-mirror" \
+         "$T/n/$G/vault-mirror" "$T/n/my-obsidian-gemini/vault-mirror" \
+         "$T/n/obsidian-gemini/my-vault-mirror"; do
+    config "$V" "$d";            expect "refuses ${d#"$T/"}"     1 "$misnamed"
+done
+config "$V" "$(dirname "$D")";   expect "refuses the holder folder" 1 "$misnamed"
+mkdir -p "$T/n/l/obsidian-gemini"
+ln -s "$T/n/obsidian" "$T/n/l/$G"
+config "$V" "$T/n/l/$G";         expect "right name, but a link elsewhere" 1 "$misnamed"
 config "$T/wrong" "$D";          expect "not a vault"            1 "not an Obsidian vault"
-config "$V" "Drive/obsidian";    expect "relative path"          1 "absolute path"
-mkdir "$V/obsidian"
-config "$V" "$V/obsidian";       expect "mirror inside vault"    1 "inside the vault"
-ln -s "$V/obsidian" "$T/obsidian"
-config "$V" "$T/obsidian";       expect "...through a symlink"   1 "inside the vault"
-rmdir "$V/obsidian"; rm "$T/obsidian"
-mkdir -p "$T/obsidian/v/.obsidian"
-config "$T/obsidian/v" "$T/obsidian"; expect "vault inside mirror" 1 "inside the mirror"
+config "$V" "Drive/$G";          expect "relative path"          1 "absolute path"
+mkdir -p "$V/$G"
+config "$V" "$V/$G";             expect "mirror inside vault"    1 "inside the vault"
+ln -s "$V/$G" "$T/link"
+config "$V" "$T/link";           expect "...through a symlink"   1 "inside the vault"
+rm -r "$V/obsidian-gemini"; rm "$T/link"
+mkdir -p "$T/$G/v/.obsidian"
+config "$T/$G/v" "$T/$G";        expect "vault inside mirror"    1 "inside the mirror"
 printf 'vault = %s\n' "$V" > "$T/config"; expect "missing setting" 1 "no value for 'mirror'"
 config "$V" "$D"
 expect "unknown option"               2 "usage:" --delete
@@ -181,6 +193,10 @@ export -f rsync
 expect "failed dry run stops"         1 "dry run exited with code 23; nothing was changed"
 check  "...before copying"            [ -z "$(ls "$D")" ]
 unset -f rsync
+
+check  "AGENTS.md and inbox left alone" \
+       [ "$(cat "$D/../AGENTS.md" "$D/../inbox/i.json")" = "a
+i" ]
 
 echo; echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]
