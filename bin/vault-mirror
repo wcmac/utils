@@ -9,20 +9,28 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 # Overridable only so the tests don't take the real lock.
 LOCK="${VAULT_MIRROR_LOCK:-/tmp/vault-mirror-$UID.lock}"
 
+DEFAULT_LIMIT=50    # files a run may delete, unless the config says otherwise
+
 usage() {
     cat <<EOF
-usage: vault-mirror [-n | --dry-run] [-h | --help]
+usage: vault-mirror [-n | --dry-run] [--allow-deletions N] [-h | --help]
 
 Make the mirror folder an exact copy of the vault, minus the patterns in
 etc/vault-excludes. Anything else in the mirror is DELETED, including
 excluded files already there. The vault is only ever read.
 
-  -n, --dry-run   list what would be copied and deleted; change nothing
+  -n, --dry-run          list what would be copied and deleted; change nothing
+  --allow-deletions N    for this run only, allow up to N files to be deleted
+
+A run that would delete more than $DEFAULT_LIMIT files is refused before anything changes,
+so a damaged vault can't empty the mirror. After a big cleanup or folder move,
+check the list with -n, then approve that number with --allow-deletions.
 
 Config file (now $CONFIG):
 
   vault = ~/path/to/My Vault
   mirror = ~/path/to/obsidian
+  max_deletions = $DEFAULT_LIMIT     (optional; 0 means never delete)
 
 Values run to the end of the line: don't quote or escape them.
 
@@ -32,20 +40,37 @@ Exits 0 on success, nonzero on any failure.
 EOF
 }
 
-dry_run=
-case "${1-}" in
-    '') ;;
-    -n|--dry-run) dry_run=1 ;;
-    -h|--help) usage; exit 0 ;;
-    *) usage >&2; exit 2 ;;
-esac
-[ $# -le 1 ] || { usage >&2; exit 2; }
+is_count() {  # a whole number, short enough for bash to compare safely
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ ${#1} -le 9 ]
+}
+
+dry_run= allowed=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n|--dry-run) dry_run=1 ;;
+        --allow-deletions)
+            is_count "${2-}" || {
+                say "vault-mirror: --allow-deletions needs a whole number" >&2; exit 2; }
+            allowed=$((10#$2)); shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift
+done
 
 # ── Config ───────────────────────────────────────────────────────────────────
 
 require_files
 vault=$(setting vault) || exit 1
 mirror=$(setting mirror) || exit 1
+limit=$DEFAULT_LIMIT
+if has_setting max_deletions; then
+    limit=$(raw_setting max_deletions) || exit 1
+    is_count "$limit" || fail "$CONFIG: max_deletions must be a whole number: $limit"
+    limit=$((10#$limit))
+fi
+limit=${allowed:-$limit}
 
 # ── Preflight ────────────────────────────────────────────────────────────────
 
@@ -78,21 +103,62 @@ refuse_cloud_only "$vault"
 # No owners, permissions or extended attributes: Google Drive doesn't keep
 # them. -O: nor folder times. -W: don't read old mirror files to compute
 # deltas, which would download them.
-rsync_opts=(-rltOW --delete --delete-excluded "--exclude-from=$EXCLUDES")
+rsync_opts=(-rltOW "--exclude-from=$EXCLUDES")
+delete_opts=(--delete --delete-excluded)
 
 total=$(count_vault_files "$vault")
 [ "$total" -gt 0 ] || fail "found no files to mirror; nothing was changed"
 
 out=$(mktemp /tmp/vault-mirror.XXXXXX) || fail "cannot create a temp file"
-rsync "${rsync_opts[@]}" ${dry_run:+-n} -i "$vault/" "$mirror/" >"$out"
-rc=$?
+
+# These read rsync's list in $out. LC_ALL=C and -a because rsync can print
+# parts of accented names as invalid UTF-8, which grep might otherwise skip.
+deletions()       { LC_ALL=C grep -a '^\*deleting' "$out"; }
+deleted_files()   { deletions | LC_ALL=C grep -av '/$'; }
+count_copied()    { LC_ALL=C grep -ac '^>f' "$out"; }
+count_lines()     { wc -l | tr -d ' '; }
+
+# Always do a dry run first, to count the deletions before changing anything.
+rsync "${rsync_opts[@]}" "${delete_opts[@]}" -n -i "$vault/" "$mirror/" >"$out" ||
+    fail "FAILED: rsync's dry run exited with code $?; nothing was changed"
+to_delete=$(deleted_files | count_lines)
+folders=$(($(deletions | count_lines) - to_delete))
+
+if [ -n "$dry_run" ]; then
+    cat "$out"
+    say "Dry run: would copy $(count_copied) files and delete $to_delete; $total files in the vault to mirror."
+    [ "$to_delete" -le "$limit" ] ||
+        say "A real run would be REFUSED: $to_delete deletions is over the limit of $limit.
+If they are all right, run: vault-mirror --allow-deletions $to_delete"
+    exit 0
+fi
+
+if [ "$to_delete" -gt "$limit" ]; then
+    deleted_files >&2
+    fail "REFUSED: this would delete $to_delete files (listed above), over the limit of $limit; nothing was changed.
+Check that the vault is complete. If these deletions are all right, run:
+  vault-mirror --allow-deletions $to_delete"
+fi
+
+# A backstop, in case the vault changes after the count. rsync counts folders
+# too, so allow for the expected ones. Its --max-delete=0 means "no limit", so
+# to allow no deletions, leave out the delete options instead.
+max=$((limit + folders))
+if [ $max -gt 0 ]; then
+    rsync "${rsync_opts[@]}" "${delete_opts[@]}" "--max-delete=$max" -i "$vault/" "$mirror/" >"$out"
+    rc=$?
+else
+    rsync "${rsync_opts[@]}" -i "$vault/" "$mirror/" >"$out"
+    rc=$?
+    # Report anything left undeleted as rsync would: exit code 25.
+    if [ $rc = 0 ]; then
+        late=$(rsync "${rsync_opts[@]}" "${delete_opts[@]}" -n -i "$vault/" "$mirror/") || rc=$?
+        case "$late" in *'*deleting'*) rc=25 ;; esac
+    fi
+fi
 
 cat "$out"
-copied=$(grep -c '^>f' "$out")
-deleted=$(grep '^\*deleting' "$out" | grep -vc '/$')
-if [ -n "$dry_run" ]; then
-    say "Dry run: would copy $copied files and delete $deleted; $total files in the vault to mirror."
-else
-    say "Copied $copied files, deleted $deleted; $total files in the vault to mirror."
-fi
+say "Copied $(count_copied) files, deleted $(deleted_files | count_lines); $total files in the vault to mirror."
+[ $rc != 25 ] ||
+    fail "FAILED: the vault changed during the run, and rsync stopped at the deletion limit; the mirror may hold files that are no longer in the vault"
 [ $rc = 0 ] || fail "FAILED: rsync exited with code $rc; the mirror may be incomplete"

@@ -16,15 +16,23 @@ require_files() {  # the exclusion list and config must be readable
     [ -r "$CONFIG" ] || fail "config file not found: $CONFIG (see --help)"
 }
 
-setting() {  # print the value of KEY, with a leading ~/ expanded
+has_setting() { grep -q "^[[:space:]]*$1[[:space:]]*=" "$CONFIG"; }
+
+raw_setting() {  # print the value of KEY as written
     local v
     v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONFIG" |
         sed 's/[[:space:]]*$//')
     case "$v" in
         '') fail "$CONFIG: no value for '$1'" ;;
         *$'\n'*) fail "$CONFIG: '$1' is set more than once" ;;
-        '~/'*) v="$HOME/${v#??}" ;;
     esac
+    printf '%s\n' "$v"
+}
+
+setting() {  # print the path set for KEY, with a leading ~/ expanded
+    local v
+    v=$(raw_setting "$1") || exit 1
+    case "$v" in '~/'*) v="$HOME/${v#??}" ;; esac
     case "$v" in /*) ;; *) fail "$CONFIG: '$1' must be an absolute path: $v" ;; esac
     printf '%s\n' "$v"
 }
