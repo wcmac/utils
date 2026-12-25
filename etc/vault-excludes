@@ -1,6 +1,7 @@
 # Files in an Obsidian vault that copies of it should leave out.
-# Used by bin/vault-mirror. One pattern per line; a pattern matches at any
-# depth. Lines starting with # are comments (rsync skips them; tar doesn't).
+# Used by bin/vault-mirror (rsync) and bin/vault-snapshot (tar). One pattern
+# per line; a pattern matches at any depth. Lines starting with # are comments
+# (rsync skips them; vault-snapshot strips them for tar, which doesn't).
 
 # Obsidian trash and per-device window state
 .trash
