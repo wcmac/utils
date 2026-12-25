@@ -2,7 +2,7 @@
 """vault-inbox – review changes proposed to an Obsidian vault, one by one.
 
 Each change is a JSON file in the inbox folder. It either creates a note or
-replaces exact pieces of text in one:
+replaces whole lines in one, quoted exactly:
 
   {"action": "create", "note": "notes/x.md", "content": "..."}
   {"action": "replace", "note": "notes/x.md",
@@ -14,8 +14,9 @@ it or skip it. Changes that break the rules below are rejected without asking.
   - The note must be a .md file inside the vault, and not in journal/ or a
     hidden folder, nor an AGENTS.md, CLAUDE.md or GEMINI.md.
   - "create" needs a note that doesn't exist, in a folder that does.
-  - Each "old" text must appear exactly once in the note, and edits must not
-    overlap. If any edit doesn't fit, none are applied.
+  - Each "old" text must be one or more whole lines, and appear exactly once in
+    the note, even as part of a line. Edits must not overlap. If any edit
+    doesn't fit, none are applied.
 
 Handled files move to applied/ or rejected/ inside the inbox; a rejected one
 gets a .reason.txt beside it. Files that aren't JSON are left alone, as are
@@ -280,6 +281,19 @@ def find_note(vault: Path, note: str) -> tuple[Path, bool]:
     return real, exists
 
 
+def is_whole_lines(text: bytes, start: int, end: int) -> bool:
+    """Whether text[start:end] is one or more whole lines, with or without the
+    last line break. Otherwise a line that was added to since the change was
+    written would still match. A line break is \\n or \\r\\n."""
+    if start > 0 and text[start - 1:start] != b'\n':
+        return False
+    if end == len(text) or text[end - 1:end] == b'\n':
+        return True
+    if text[end - 1:end + 1] == b'\r\n':        # it would split the line break
+        return False
+    return text.startswith((b'\n', b'\r\n'), end)
+
+
 def apply_edits(text: bytes, edits: object) -> bytes:
     if not isinstance(edits, list) or not edits:
         raise Rejected('"edits" must be a non-empty list')
@@ -295,6 +309,10 @@ def apply_edits(text: bytes, edits: object) -> bytes:
             raise Rejected(f'edit {n}: the "old" text is not in the note')
         if text.find(old, start + 1) >= 0:
             raise Rejected(f'edit {n}: the "old" text appears more than once')
+        if not is_whole_lines(text, start, start + len(old)):
+            raise Rejected(f'edit {n}: the "old" text must be whole lines, exactly '
+                           'as they are in the note now. The note may have '
+                           'changed: read it again.')
         spans.append((start, start + len(old), new, n))
     spans.sort()
     out, pos, last = [], 0, 0

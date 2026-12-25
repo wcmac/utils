@@ -247,7 +247,7 @@ def test_rejections():
             'appears more than once')
     rejects('empty old text', edit(('', 'x')), '"old" is empty')
     rejects('an edit with no effect', edit(('- one', '- one')), 'no difference')
-    rejects('overlapping edits', edit(('- two', 'x'), ('- one\n- c', 'y'), ('caf', 'z'), ('one\n', 'w')),
+    rejects('overlapping edits', edit(('- café\n- two', 'x'), ('# A', 'y'), ('- one\n- café', 'z')),
             'overlap')
     rejects('all edits if one fails', edit(('- one', '- 1'), ('- three', 'x')), 'edit 2')
     check('no state folder was needed', not STATE.exists())
@@ -261,7 +261,7 @@ def test_apply():
     a.chmod(0o640)
     subprocess.run(['xattr', '-w', 'user.tag', 'blue', a], check=True)
     original = a.read_bytes()
-    put(edit(('- two\n', '- 2\n- drei\n'), ('- one', '- naïve 🎉'), ('é\n', 'é!\n')))
+    put(edit(('- two\n', '- 2\n- drei\n'), ('- one', '- naïve 🎉'), ('- café\n', '- café!\n')))
     code = run('a\n')
     check('applies several edits', code == 0 and '1 applied, 0 rejected, 0 skipped' in out
           and a.read_text() == '# A\n\n- naïve 🎉\n- café!\n- 2\n- drei\n', a.read_text())
@@ -288,14 +288,14 @@ def test_apply():
 
     raw = 'x\r\ny\x0b\u2028z\n\n  end'.encode()
     (V / 'notes/raw.md').write_bytes(raw)
-    put(edit(('y', 'Y'), note='NOTES/RAW.md'))
+    put(edit(('y\x0b\u2028z', 'Y\x0b\u2028z'), note='NOTES/RAW.md'))
     code = run('a\n')
     check('keeps other bytes, and no final newline',
           (V / 'notes/raw.md').read_bytes() == raw.replace(b'y', b'Y'))
     check('...says so', '\\ No newline at end of note' in out or 'end' not in out)
     check('...uses the real name', 'replace notes/raw.md' in out
           and 'raw.md' in os.listdir(V / 'notes'))
-    put(edit(('end', 'end\n'), note='notes/raw.md'))
+    put(edit(('  end', '  end\n'), note='notes/raw.md'))
     run('a\n')
     check('adds a final newline', (V / 'notes/raw.md').read_bytes().endswith(b'  end\n')
           and '\\ No newline at end of note' in out)
@@ -307,6 +307,50 @@ def test_apply():
     (IN / 'c.json').rename(IN / 'x\x1b[31m.json')
     run('s\n')
     check('...in file names too', '\x1b' not in out and 'x⟨U+001B⟩[31m.json' in out)
+
+
+def test_whole_lines():
+    reset()
+    note = V / 'notes/w.md'
+    whole = 'edit 1: the "old" text must be whole lines'
+
+    def bad(what, text, old, reason=whole):
+        note.write_bytes(text.encode())
+        rejects(what, edit((old, 'NEW'), note='notes/w.md'), reason)
+
+    def good(what, text, old, new, want):
+        note.write_bytes(text.encode())
+        put(edit((old, new), note='notes/w.md'))
+        code = run('a\n')
+        check(f'accepts {what}', code == 0 and note.read_bytes() == want.encode(),
+              note.read_bytes())
+
+    # The conflict from the first trial: a word was added after Gemini read it.
+    bad('a line that had text added at its end', 'a\n- buy milk today\nb\n', '- buy milk')
+    bad('a line that had text added at its start', 'a\n- [ ] buy milk\nb\n', 'buy milk')
+    bad('...quoted with its line break', 'a\n- [ ] buy milk\nb\n', 'buy milk\n')
+    bad('part of a line', 'a\n- buy milk today\nb\n', 'milk')
+    bad('several lines, the last one longer now', 'a\nb\nc more\n', 'a\nb\nc')
+    bad('several lines, the first one longer now', 'more a\nb\nc\n', 'a\nb\nc\n')
+    bad('a last line that had text added', 'a\nb more', 'b')
+    bad('a line that had a space added', 'a\nb \nc\n', 'b')
+    bad('a line break and the next line', 'a\nb\nc\n', '\nb')
+    bad('part of a CRLF line', 'a\r\nb more\r\n', 'b')
+    bad('half of a CRLF line break', 'a\r\nb\r\n', 'b\r')
+    bad('a whole line that is also part of another', 'b\nab\n', 'b', 'appears more than once')
+
+    good('the first line', 'a\nb\n', 'a', 'A', 'A\nb\n')
+    good('one line', 'a\nb\nc\n', 'b', 'B', 'a\nB\nc\n')
+    good('one line with its line break', 'a\nb\nc\n', 'b\n', '', 'a\nc\n')
+    good('several lines', 'a\nb\nc\nd\n', 'b\nc', 'X', 'a\nX\nd\n')
+    good('several lines with a blank one', 'a\n\nc\nd\n', 'a\n\nc\n', 'X\n', 'X\nd\n')
+    good('the last line', 'a\nb\n', 'b', 'B', 'a\nB\n')
+    good('the last line with its line break', 'a\nb\n', 'b\n', 'B\n', 'a\nB\n')
+    good('the last line of a note without a final one', 'a\nb', 'b', 'B', 'a\nB')
+    good('the whole note', 'a\nb', 'a\nb', 'B', 'B')
+    good('a CRLF line', 'a\r\nb\r\nc\r\n', 'b', 'B', 'a\r\nB\r\nc\r\n')
+    good('a CRLF line with its line break', 'a\r\nb\r\nc\r\n', 'b\r\n', 'B\r\n',
+         'a\r\nB\r\nc\r\n')
 
 
 def test_answers():
@@ -524,8 +568,8 @@ def put_in_place(temp, change):
 # A shell's background jobs ignore Ctrl-C, and would pass that on to vault-inbox.
 signal.signal(signal.SIGINT, signal.default_int_handler)
 try:
-    for test in (test_config, test_rejections, test_apply, test_answers, test_left_alone,
-                 test_order, test_changed_meanwhile, test_cloud_only, test_interrupted):
+    for test in (test_config, test_rejections, test_apply, test_whole_lines, test_answers,
+                 test_left_alone, test_order, test_changed_meanwhile, test_cloud_only, test_interrupted):
         test()
 finally:
     shutil.rmtree(T, ignore_errors=True)
