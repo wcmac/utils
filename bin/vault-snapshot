@@ -1,0 +1,93 @@
+#!/bin/bash
+# vault-snapshot – save a dated .tgz of an Obsidian vault.
+# Run with --help for details.
+
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+. "$ROOT/lib/vault-common.sh" || exit 1
+
+usage() {
+    cat <<EOF
+usage: vault-snapshot [-h | --help] [label]
+
+Save the whole vault, minus the patterns in etc/vault-excludes, as
+obsidian-vault-YYYY-MM-DD[-label].tgz in the snapshots folder. If that name
+is taken, -HHMM is added; an existing snapshot is never overwritten. The
+vault is only ever read.
+
+A label may use letters, digits, dots, hyphens and underscores:
+
+  vault-snapshot before-migration
+
+Config file, shared with vault-mirror (now $CONFIG):
+
+  vault = ~/path/to/My Vault
+  snapshots = ~/path/to/snapshots folder
+
+Values run to the end of the line: don't quote or escape them.
+
+Refuses to run if any vault file is cloud-only (evicted by iCloud), or if
+the snapshots folder is missing or inside the vault. Exits 0 on success,
+nonzero on any failure.
+EOF
+}
+
+case "${1-}" in -h|--help) usage; exit 0 ;; -*) usage >&2; exit 2 ;; esac
+[ $# -le 1 ] || { usage >&2; exit 2; }
+label=${1-}
+case "$label" in *[!A-Za-z0-9._-]*) fail "bad label (see --help): $label" ;; esac
+
+# ── Preflight ────────────────────────────────────────────────────────────────
+
+require_files
+vault=$(setting vault) || exit 1
+snapshots=$(setting snapshots) || exit 1
+[ -d "$vault" ]     || fail "vault not found: $vault"
+[ -d "$snapshots" ] || fail "snapshots folder not found: $snapshots"
+vault=$(cd "$vault" && pwd -P)         || fail "cannot open the vault"
+snapshots=$(cd "$snapshots" && pwd -P) || fail "cannot open the snapshots folder"
+[ -d "$vault/.obsidian" ] || fail "not an Obsidian vault (no .obsidian folder): $vault"
+is_within "$snapshots" "$vault" && fail "the snapshots folder is inside the vault: $snapshots"
+
+refuse_cloud_only "$vault"
+
+# ── Build and check the archive in /tmp ──────────────────────────────────────
+
+umask 077    # the archive holds private notes
+tmp=$(mktemp -d /tmp/vault-snapshot.XXXXXX) || fail "cannot create a temp folder"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# tar would take the list's comments and blank lines as patterns.
+grep -vE '^[[:space:]]*(#|$)' "$EXCLUDES" >"$tmp/excludes"
+COPYFILE_DISABLE=1 tar --no-mac-metadata -czf "$tmp/vault.tgz" -X "$tmp/excludes" \
+    -C "$(dirname "$vault")" "./$(basename "$vault")" ||
+    fail "FAILED: tar could not archive the whole vault; no snapshot saved"
+tar -tvzf "$tmp/vault.tgz" >"$tmp/list" ||
+    fail "FAILED: the archive is unreadable; no snapshot saved"
+
+# rsync reads the same exclusion list by slightly stricter rules (tar's * also
+# matches /), so a file wrongly left out shows up as a different count.
+files=$(grep -c '^[-h]' "$tmp/list")
+expected=$(count_vault_files "$vault")
+[ "$files" -gt 0 ] || fail "found no files to archive; no snapshot saved"
+[ "$files" = "$expected" ] ||
+    fail "FAILED: the archive has $files files but the vault has $expected; no snapshot saved.
+If the vault was changing, retry. If not, a pattern in etc/vault-excludes matches too much."
+
+# ── Move it into place ───────────────────────────────────────────────────────
+
+name="obsidian-vault-$(date +%Y-%m-%d)${label:+-$label}"
+[ ! -e "$snapshots/$name.tgz" ] || name="$name-$(date +%H%M)"
+dest="$snapshots/$name.tgz"
+[ ! -e "$dest" ] || fail "already exists, so no snapshot was saved: $dest"
+
+sum=$(md5 -q "$tmp/vault.tgz")
+# -n: never overwrite, even if the name was taken a moment ago.
+mv -n "$tmp/vault.tgz" "$dest" || fail "FAILED: could not save $dest"
+[ ! -e "$tmp/vault.tgz" ] || fail "already exists, so no snapshot was saved: $dest"
+[ "$(md5 -q "$dest")" = "$sum" ] || fail "FAILED: the saved snapshot is damaged: $dest"
+
+say "Saved $dest"
+say "$files files, $(du -h "$dest" | awk '{print $1}')"

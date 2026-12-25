@@ -6,6 +6,7 @@ Personal command-line utilities and shell configuration.
 
 - `bin/` — executable scripts
 - `etc/` — data files the scripts use
+- `lib/` — shell code shared between scripts
 - `zsh/` — zsh configuration, intended to be sourced from `~/.zshrc`
 
 ## Setup
